@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+Backup/
+backups/
+logs/
+.DS_Store
+
+# Local backup scripts
+data_job_backup.py
+data_job_preclean_backup.py
