@@ -30,7 +30,7 @@ st.caption(
 # MODEL FILE LOCATIONS
 # --------------------------------------------------
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = PROJECT_ROOT / "Models"
 
 
