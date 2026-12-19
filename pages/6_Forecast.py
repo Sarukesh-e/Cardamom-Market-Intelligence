@@ -5,20 +5,11 @@ import joblib
 
 from pathlib import Path
 from database import get_price_history
-from styles import apply_global_styles
 
+# Global styling comes from app.py. Do not import styles.py or call
+# st.set_page_config here: the old styles file would override the new theme
+# on this page only.
 
-# --------------------------------------------------
-# PAGE SETUP
-# --------------------------------------------------
-
-st.set_page_config(
-    page_title="Forecast | Cardamom Market",
-    page_icon="📈",
-    layout="wide"
-)
-
-apply_global_styles()
 
 st.title("📈 Cardamom Price Forecast")
 st.caption(
@@ -27,40 +18,72 @@ st.caption(
 
 
 # --------------------------------------------------
+# SMALL HELPERS
+# --------------------------------------------------
+
+def stretch(func, *args, **kwargs):
+    """Fill the container width on both old and new Streamlit versions."""
+    try:
+        return func(*args, width="stretch", **kwargs)
+    except TypeError:
+        return func(*args, use_container_width=True, **kwargs)
+
+
+def find_project_dir(*names):
+    """Find a project folder (e.g. Models) by walking up from this file."""
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        for name in names:
+            candidate = parent / name
+            if candidate.is_dir():
+                return candidate
+    return here.parents[1] / names[0]
+
+
+# --------------------------------------------------
 # MODEL FILE LOCATIONS
 # --------------------------------------------------
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MODEL_DIR = PROJECT_ROOT / "Models"
+MODEL_DIR = find_project_dir("Models", "models")
 
 
 # --------------------------------------------------
 # LOAD MODELS AND CONFIGURATIONS
 # --------------------------------------------------
 
+def models_signature(directory):
+    """Changes whenever a model file changes, so retrained models reload."""
+    return tuple(
+        (path.name, path.stat().st_mtime_ns)
+        for path in sorted(directory.glob("*.pkl"))
+    )
+
+
 @st.cache_resource
-def load_forecast_models():
+def load_forecast_models(model_dir, signature):
+
+    directory = Path(model_dir)
 
     models = {}
 
     for horizon in [7, 14, 30]:
 
         model_path = (
-            MODEL_DIR / f"cardamom_direction_{horizon}d.pkl"
+            directory / f"cardamom_direction_{horizon}d.pkl"
         )
 
         models[horizon] = joblib.load(model_path)
 
     feature_config = joblib.load(
-        MODEL_DIR / "cardamom_feature_config.pkl"
+        directory / "cardamom_feature_config.pkl"
     )
 
     uncertainty_config = joblib.load(
-        MODEL_DIR / "cardamom_uncertainty_config.pkl"
+        directory / "cardamom_uncertainty_config.pkl"
     )
 
     alert_config = joblib.load(
-        MODEL_DIR / "cardamom_alert_config.pkl"
+        directory / "cardamom_alert_config.pkl"
     )
 
     return (
@@ -167,7 +190,7 @@ def prepare_features(price_data):
 
     # Calendar features
     df["Month"] = df["Date"].dt.month
-    df["Day_of_Week"] = df["Date"].dt.dayofweek
+    df["Day_of_Week"] = df["Date"].dt.day_of_week
     df["Quarter"] = df["Date"].dt.quarter
 
     df["Month_Sin"] = np.sin(
@@ -232,7 +255,7 @@ def calculate_technical_signal(row):
 try:
 
     models, feature_config, uncertainty_config, alert_config = (
-        load_forecast_models()
+        load_forecast_models(str(MODEL_DIR), models_signature(MODEL_DIR))
     )
 
     price_data = get_price_history()
@@ -400,22 +423,20 @@ try:
 
         ml_direction = "MIXED"
 
-    if technical_signal == "BULLISH" and ml_direction == "UPWARD":
-
-        alert_type = "POTENTIAL PRICE RISE"
-
-    elif technical_signal == "BEARISH" and ml_direction == "DOWNWARD":
-
-        alert_type = "POTENTIAL PRICE FALL"
-
-    elif technical_signal == "MIXED":
-
-        alert_type = "UNCERTAIN MARKET"
-
-    else:
-
+    # NOTE: this rule is stricter than the one on the Signals & Backtest page.
+    # When the technical signal is MIXED, this page shows UNCERTAIN MARKET,
+    # while the Signals page shows a rise or fall alert. Keep both pages on
+    # the same rule once you decide which one is correct.
+    if ml_direction == "UPWARD" and technical_signal == "BEARISH":
         alert_type = "CONFLICTING SIGNALS - MONITOR"
-
+    elif ml_direction == "DOWNWARD" and technical_signal == "BULLISH":
+        alert_type = "CONFLICTING SIGNALS - MONITOR"
+    elif ml_direction == "UPWARD":
+        alert_type = "POTENTIAL PRICE RISE"
+    elif ml_direction == "DOWNWARD":
+        alert_type = "POTENTIAL PRICE FALL"
+    else:
+        alert_type = "UNCERTAIN MARKET"
     alert = alert_config[alert_type]
 
     st.divider()
@@ -474,14 +495,14 @@ try:
 
     range_df = pd.DataFrame(range_rows)
 
-    st.dataframe(
+    stretch(
+        st.dataframe,
         range_df.style.format({
             "90% Lower Reference": "₹{:,.2f}",
             "90% Upper Reference": "₹{:,.2f}",
             "95% Lower Reference": "₹{:,.2f}",
             "95% Upper Reference": "₹{:,.2f}"
         }),
-        use_container_width=True,
         hide_index=True
     )
 
@@ -526,9 +547,9 @@ try:
 
     ])
 
-    st.dataframe(
+    stretch(
+        st.dataframe,
         performance,
-        use_container_width=True,
         hide_index=True
     )
 

@@ -11,11 +11,14 @@ Usage (run from the Public_Cardamom_App folder):
     python data_job.py --backup            # safety copy of the database
     python data_job.py --update            # fetch the latest auctions and store them
     python data_job.py --update --pages 5  # read more pages (10 rows per page)
+    python data_job.py --freshness         # website vs records vs daily prices
+    python data_job.py --rebuild-prices    # make daily prices match the records
 """
 
 import argparse
 import hashlib
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -57,6 +60,16 @@ HISTORICAL_RECORD_SOURCE = "historical_csv"
 
 LIVE_SOURCE = "Spices Board live auction (daily weighted mean)"
 HISTORICAL_SOURCE = "Historical auction dataset (daily weighted mean)"
+
+# fetch_log status written when the historical CSV has been fully loaded.
+# The public app treats a database as ready only when this record exists.
+HISTORY_STATUS = "HISTORY_LOADED"
+
+# Cross-process lock used while the first-time load runs. The file is only a
+# handle for the operating-system lock; it stays on disk (do not commit it).
+INIT_LOCK_PATH = DB_PATH.parent / ".init.lock"
+INIT_LOCK_WAIT_SECONDS = 300      # how long a second visitor waits
+INIT_LOCK_RETRY_SECONDS = 0.5     # pause between attempts to take the lock
 
 MAX_PLAUSIBLE_PRICE = 20000
 MIN_PLAUSIBLE_PRICE = 100
@@ -461,7 +474,12 @@ def clean_auctions(raw):
             errors="coerce",
         )
 
-    data["Auctioneer"] = data["Auctioneer"].astype(str).str.strip()
+    # pandas 3 keeps a missing value as NaN after astype(str) (older versions
+    # turned it into the text "nan"), so blanks are made explicit here and
+    # then rejected by the validity check below.
+    data["Auctioneer"] = (
+        data["Auctioneer"].fillna("").astype(str).str.strip()
+    )
 
     avg = data["Avg.Price (Rs./Kg)"]
     low = data["MinPrice (Rs./Kg)"]
@@ -847,25 +865,29 @@ def ensure_auction_table():
 def _records_from_db(conn, dates):
     """Stored auction rows for the given dates, with standard column names."""
 
-    if not dates:
-        return pd.DataFrame(columns=list(COLUMN_KEYS.values()))
+    dates = list(dates)
 
-    marks = ",".join("?" for _ in dates)
+    columns = list(COLUMN_KEYS.values())
 
-    rows = conn.execute(
-        f"""
-        SELECT auction_date, auctioneer, no_of_lots, qty_arrived_kg,
-               qty_sold_kg, max_price, min_price, avg_price
-        FROM auction_records
-        WHERE auction_date IN ({marks})
-        """,
-        list(dates),
-    ).fetchall()
+    rows = []
 
-    frame = pd.DataFrame(
-        [tuple(row) for row in rows],
-        columns=list(COLUMN_KEYS.values()),
-    )
+    # Older SQLite builds allow only 999 "?" per query, so ask in chunks.
+    for start in range(0, len(dates), 500):
+
+        chunk = dates[start:start + 500]
+        marks = ",".join("?" for _ in chunk)
+
+        rows += conn.execute(
+            f"""
+            SELECT auction_date, auctioneer, no_of_lots, qty_arrived_kg,
+                   qty_sold_kg, max_price, min_price, avg_price
+            FROM auction_records
+            WHERE auction_date IN ({marks})
+            """,
+            chunk,
+        ).fetchall()
+
+    frame = pd.DataFrame([tuple(row) for row in rows], columns=columns)
 
     frame["Date of Auction"] = pd.to_datetime(frame["Date of Auction"])
 
@@ -874,6 +896,95 @@ def _records_from_db(conn, dates):
 
 def _clean_float(value):
     return None if pd.isna(value) else float(value)
+
+
+OWN_PRICE_SOURCES = (LIVE_SOURCE, HISTORICAL_SOURCE)
+
+PRICE_TOLERANCE = 0.005          # rupees; smaller differences are rounding
+
+
+def _store_daily_prices(conn, dates, daily_source, overwrite_foreign=False):
+    """Make the daily price of every date in `dates` equal to the
+    quantity-weighted mean of that day's STORED auction records.
+
+    * a missing price is inserted;
+    * a price this job wrote earlier is corrected when it differs (so a day
+      first seen with only some auctioneers is replaced as more arrive);
+    * a price written by something else is left alone unless
+      `overwrite_foreign` is True (the explicit --rebuild-prices command),
+      in which case the old value is kept in the notes column.
+    Returns counts plus the list of changes as (date, old, new).
+    """
+
+    result = {
+        "added": 0, "updated": 0, "unchanged": 0,
+        "foreign_kept": 0, "foreign_conflicts": 0, "changes": [],
+    }
+
+    if not dates:
+        return result
+
+    daily = calculate_daily_averages(_records_from_db(conn, dates))
+
+    for _, day in daily.iterrows():
+
+        price = float(day["price_per_kg"])
+
+        old = conn.execute(
+            "SELECT id, source, price_per_kg FROM prices "
+            "WHERE price_date = ?",
+            (day["price_date"],),
+        ).fetchone()
+
+        if old is None:
+            conn.execute(
+                "INSERT INTO prices(price_date, price_per_kg, "
+                "source, notes) VALUES (?, ?, ?, ?)",
+                (
+                    day["price_date"], price, daily_source,
+                    "Daily quantity-weighted mean of auction records",
+                ),
+            )
+            result["added"] += 1
+            result["changes"].append((day["price_date"], None, price))
+            continue
+
+        own = old["source"] in OWN_PRICE_SOURCES
+        difference = abs(old["price_per_kg"] - price)
+
+        if difference <= (1e-6 if own else PRICE_TOLERANCE):
+            result["unchanged"] += 1
+            continue
+
+        if own:
+            conn.execute(
+                "UPDATE prices SET price_per_kg = ? WHERE id = ?",
+                (price, old["id"]),
+            )
+
+        elif overwrite_foreign:
+            conn.execute(
+                "UPDATE prices SET price_per_kg = ?, source = ?, notes = ? "
+                "WHERE id = ?",
+                (
+                    price, daily_source,
+                    f"Recomputed from auction records (was "
+                    f"{old['price_per_kg']:.2f}, source: {old['source']})",
+                    old["id"],
+                ),
+            )
+
+        else:
+            result["foreign_kept"] += 1
+            result["foreign_conflicts"] += 1
+            continue
+
+        result["updated"] += 1
+        result["changes"].append(
+            (day["price_date"], float(old["price_per_kg"]), price)
+        )
+
+    return result
 
 
 def import_live_auctions(
@@ -899,9 +1010,11 @@ def import_live_auctions(
         data["_record_hash"] = data.apply(create_record_hash, axis=1)
 
     inserted = updated = unchanged = kept = 0
-    prices_added = prices_updated = prices_skipped = 0
+    prices_added = prices_updated = prices_skipped = price_conflicts = 0
 
     with connect() as conn:
+
+        conn.execute("BEGIN IMMEDIATE")
 
         ensure_schema(conn)
 
@@ -1020,46 +1133,41 @@ def import_live_auctions(
                 data["Date of Auction"].dt.strftime("%Y-%m-%d").unique()
             )
 
-            if not data.attrs.get("reached_end", True) and len(dates) > 1:
-                dates = dates[1:]          # drop the oldest, maybe partial
-            elif not data.attrs.get("reached_end", True):
-                dates = []
+            # The oldest date of a truncated fetch may be only partly
+            # visible on the website, so it is left out this time.
+            partial_date = None
 
-            daily = calculate_daily_averages(_records_from_db(conn, dates))
+            if not data.attrs.get("reached_end", True) and dates:
+                partial_date = dates[0]
+                dates = dates[1:]
 
-            for _, day in daily.iterrows():
+            # Heal: any stored auction date that never received a daily
+            # price (for example saved earlier with add_daily_prices=False)
+            # gets one now, so prices can never fall behind the records.
+            missing = [
+                row[0] for row in conn.execute(
+                    "SELECT DISTINCT auction_date FROM auction_records "
+                    "WHERE auction_date NOT IN (SELECT price_date FROM prices)"
+                )
+                if row[0] != partial_date
+            ]
 
-                price = float(day["price_per_kg"])
+            stats = _store_daily_prices(
+                conn, sorted(set(dates) | set(missing)), daily_source
+            )
 
-                old = conn.execute(
-                    "SELECT id, source, price_per_kg FROM prices "
-                    "WHERE price_date = ?",
-                    (day["price_date"],),
-                ).fetchone()
+            prices_added = stats["added"]
+            prices_updated = stats["updated"]
+            prices_skipped = stats["unchanged"] + stats["foreign_kept"]
+            price_conflicts = stats["foreign_conflicts"]
 
-                if old is None:
-                    conn.execute(
-                        "INSERT INTO prices(price_date, price_per_kg, "
-                        "source, notes) VALUES (?, ?, ?, ?)",
-                        (
-                            day["price_date"], price, daily_source,
-                            "Daily quantity-weighted mean of auction records",
-                        ),
-                    )
-                    prices_added += 1
-
-                elif old["source"] == daily_source:
-                    if abs(old["price_per_kg"] - price) > 1e-6:
-                        conn.execute(
-                            "UPDATE prices SET price_per_kg = ? WHERE id = ?",
-                            (price, old["id"]),
-                        )
-                        prices_updated += 1
-                    else:
-                        prices_skipped += 1
-
-                else:
-                    prices_skipped += 1     # other source: never overwritten
+            if price_conflicts:
+                log.warning(
+                    "%s daily price(s) written by another source differ from "
+                    "the stored auction records and were kept. Run "
+                    "'python data_job.py --rebuild-prices' to correct them.",
+                    price_conflicts,
+                )
 
     return {
         "auction_records_inserted": inserted,
@@ -1069,6 +1177,7 @@ def import_live_auctions(
         "daily_prices_inserted": prices_added,
         "daily_prices_updated": prices_updated,
         "existing_price_dates_skipped": prices_skipped,
+        "price_conflicts": price_conflicts,
     }
 
 
@@ -1141,13 +1250,312 @@ def import_historical_csv(csv_path):
     )
 
     log_run(
-        status="HISTORY_LOADED",
+        status=HISTORY_STATUS,
         data=data,
         result=result,
         message=f"Loaded {Path(csv_path).name}",
     )
 
     return data, result
+
+
+# =========================================================
+# REBUILD DAILY PRICES FROM THE STORED AUCTION RECORDS
+# =========================================================
+
+def rebuild_daily_prices(days=None):
+    """Recompute daily prices from the stored auction records so that every
+    day's price matches that day's records (quantity-weighted).
+
+    Unlike a normal update this also corrects prices written by another
+    source; the old value is kept in the notes column. Auction records are
+    never changed or deleted. `days` limits the work to the most recent
+    N days; None rebuilds every date.
+    Returns {"dates": n, "added": n, "updated": n, "unchanged": n,
+             "changes": [(date, old, new), ...]}.
+    """
+
+    with connect() as conn:
+
+        conn.execute("BEGIN IMMEDIATE")
+
+        ensure_schema(conn)
+
+        latest = conn.execute(
+            "SELECT MAX(auction_date) FROM auction_records"
+        ).fetchone()[0]
+
+        if latest is None:
+            raise ValueError("There are no auction records to rebuild "
+                             "prices from.")
+
+        query = (
+            "SELECT auction_date, "
+            "MAX(CASE WHEN source = ? THEN 0 ELSE 1 END) AS has_live "
+            "FROM auction_records"
+        )
+
+        params = [HISTORICAL_RECORD_SOURCE]
+
+        if days:
+            cutoff = (
+                date.fromisoformat(latest) - timedelta(days=int(days))
+            ).isoformat()
+            query += " WHERE auction_date >= ?"
+            params.append(cutoff)
+
+        query += " GROUP BY auction_date"
+
+        rows = conn.execute(query, params).fetchall()
+
+        # Days made only of historical records keep the historical label.
+        historical = [r[0] for r in rows if r[1] == 0]
+        live = [r[0] for r in rows if r[1] == 1]
+
+        total = {"added": 0, "updated": 0, "unchanged": 0, "changes": []}
+
+        for group, label in ((historical, HISTORICAL_SOURCE),
+                             (live, LIVE_SOURCE)):
+
+            stats = _store_daily_prices(conn, sorted(group), label,
+                                        overwrite_foreign=True)
+
+            for key in ("added", "updated", "unchanged"):
+                total[key] += stats[key]
+
+            total["changes"] += stats["changes"]
+
+    total["dates"] = len(rows)
+    total["changes"].sort(reverse=True)
+
+    return total
+
+
+# =========================================================
+# FIRST-TIME INITIALISATION (used by the public app)
+# =========================================================
+
+def database_status():
+    """Is the public database ready to serve the website?
+
+    Returns (state, detail) where state is one of
+      'ready'       tables exist, auction records and daily prices are
+                    stored, and a HISTORY_LOADED record proves the
+                    historical load finished;
+      'missing'     there is no database file;
+      'incomplete'  the file exists but the load never finished (empty file,
+                    missing tables, no completion record, or another
+                    process is still writing);
+      'unreadable'  the file is not a usable SQLite database.
+    Read-only: nothing is created or changed.
+    """
+
+    if not DB_PATH.exists():
+        return "missing", "no database file"
+
+    try:
+        conn = sqlite3.connect(DB_PATH.as_uri() + "?mode=ro", uri=True,
+                               timeout=10)
+    except sqlite3.Error as error:
+        return "unreadable", str(error)
+
+    try:
+        tables = {
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+
+        needed = {"auction_records", "prices", "fetch_log"}
+
+        if not needed <= tables:
+            return "incomplete", f"missing tables {sorted(needed - tables)}"
+
+        records = conn.execute(
+            "SELECT COUNT(*) FROM auction_records").fetchone()[0]
+        prices = conn.execute("SELECT COUNT(*) FROM prices").fetchone()[0]
+
+        if records == 0 or prices == 0:
+            return "incomplete", "no auction records or daily prices yet"
+
+        done = conn.execute(
+            "SELECT COUNT(*) FROM fetch_log WHERE status = ? "
+            "AND COALESCE(valid_records, 0) > 0",
+            (HISTORY_STATUS,),
+        ).fetchone()[0]
+
+        if done == 0:
+            return "incomplete", "no completed historical load recorded"
+
+        return "ready", f"{records:,} records, {prices:,} daily prices"
+
+    except sqlite3.OperationalError as error:
+        # locked by a writer, or a legacy table without the log columns
+        return "incomplete", str(error)
+
+    except sqlite3.DatabaseError as error:
+        return "unreadable", str(error)
+
+    finally:
+        conn.close()
+
+
+def _try_lock(lock_file):
+    """Try once to take an exclusive operating-system lock on the open file.
+    Returns True when the lock was taken, False when another process holds
+    it. Any other problem (for example a filesystem without lock support)
+    is raised instead of being mistaken for "busy"."""
+
+    if os.name == "nt":
+
+        import msvcrt
+
+        lock_file.seek(0)
+
+        try:
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+
+        return True
+
+    import fcntl
+
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+
+    return True
+
+
+def _unlock(lock_file):
+    """Release the lock taken by _try_lock (closing the file would also
+    release it, so a failure here is only logged)."""
+
+    try:
+        if os.name == "nt":
+
+            import msvcrt
+
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+
+        else:
+
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    except OSError as error:
+        log.warning("Could not release the initialisation lock: %s", error)
+
+
+@contextmanager
+def initialisation_lock(wait=INIT_LOCK_WAIT_SECONDS):
+    """Cross-process lock for the first-time load: only one process loads,
+    the others wait here.
+
+    Uses an operating-system file lock (msvcrt on Windows, fcntl elsewhere).
+    The system releases it automatically if the holder crashes or is
+    killed, so a dead process can never leave the site stuck, and no
+    "stale lock" timer is needed. Raises TimeoutError if the lock is still
+    held when `wait` seconds have passed.
+    (The import itself is idempotent and SQLite serialises its writes, so
+    even without this lock no data could be duplicated; the lock only
+    avoids repeating the work.)
+    """
+
+    INIT_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    deadline = time.monotonic() + wait
+
+    with open(INIT_LOCK_PATH, "a+b") as lock_file:
+
+        if os.name == "nt":
+            # Windows locks a byte range, so the file needs at least 1 byte.
+            lock_file.seek(0, os.SEEK_END)
+
+            if lock_file.tell() == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+
+        while not _try_lock(lock_file):
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "Another session is preparing the database."
+                )
+
+            time.sleep(INIT_LOCK_RETRY_SECONDS)
+
+        try:
+            yield
+        finally:
+            _unlock(lock_file)
+
+
+def _refuse_unreadable(state, detail):
+    """Never touch a file that is not a usable SQLite database."""
+
+    if state == "unreadable":
+        raise RuntimeError(f"Database file is not usable: {detail}")
+
+
+def initialise_database(csv_path=DEFAULT_HISTORY_CSV,
+                        lock_wait=INIT_LOCK_WAIT_SECONDS):
+    """Make sure the public database is ready, loading the historical CSV
+    only when that is actually needed.
+
+    Returns {"action": "none" | "waited" | "imported", ...}:
+      none      the database was already ready;
+      waited    another session finished the load while this one waited;
+      imported  this call loaded the CSV.
+    Existing records are never deleted: an unfinished database is completed
+    by the same safe import, which skips what is already stored.
+    Raises RuntimeError (unusable database), FileNotFoundError (no CSV),
+    TimeoutError (lock not released in time) or the import's own error.
+    """
+
+    state, detail = database_status()
+
+    if state == "ready":
+        return {"action": "none"}
+
+    _refuse_unreadable(state, detail)
+
+    csv_path = Path(csv_path)
+
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Historical CSV not found: {csv_path.name}")
+
+    with initialisation_lock(lock_wait):
+
+        # Another session may have finished while this one was waiting.
+        state, detail = database_status()
+
+        if state == "ready":
+            return {"action": "waited"}
+
+        _refuse_unreadable(state, detail)
+
+        log.info("Initialising database (%s: %s)", state, detail)
+
+        try:
+            _, result = import_historical_csv(csv_path)
+        except Exception as error:
+            log_run("INIT_ERROR",
+                    message=f"{type(error).__name__}: {error}")
+            raise
+
+        state, detail = database_status()
+
+        if state != "ready":
+            raise RuntimeError(
+                f"The load finished but the database is not ready: {detail}"
+            )
+
+        return {"action": "imported", **result}
 
 
 # =========================================================
@@ -1196,9 +1604,12 @@ def log_run(status, data=None, result=None, message=""):
                 ),
             )
 
+            # Keep the newest 500 rows, but never trim the record that
+            # proves the historical load finished.
             conn.execute(
-                "DELETE FROM fetch_log WHERE id NOT IN "
-                "(SELECT id FROM fetch_log ORDER BY id DESC LIMIT 500)"
+                "DELETE FROM fetch_log WHERE status <> ? AND id NOT IN "
+                "(SELECT id FROM fetch_log ORDER BY id DESC LIMIT 500)",
+                (HISTORY_STATUS,),
             )
 
     except Exception as error:                      # logging must not crash
@@ -1511,7 +1922,31 @@ def verify_database():
         missing_prices = one(
             "SELECT COUNT(DISTINCT auction_date) FROM auction_records "
             "WHERE auction_date NOT IN (SELECT price_date FROM prices)")
-        check("auction dates without a daily price", missing_prices)
+        check("auction dates without a daily price", missing_prices,
+              missing_prices == 0)
+
+        stale = conn.execute(
+            "SELECT p.price_date, p.price_per_kg, r.weighted, p.source "
+            "FROM prices p JOIN ("
+            "  SELECT auction_date AS day, "
+            "         SUM(avg_price * qty_sold_kg) / SUM(qty_sold_kg) "
+            "         AS weighted "
+            "  FROM auction_records WHERE qty_sold_kg > 0 "
+            "  GROUP BY auction_date"
+            ") r ON r.day = p.price_date "
+            "WHERE ABS(p.price_per_kg - r.weighted) > 0.01 "
+            "ORDER BY p.price_date DESC"
+        ).fetchall()
+
+        check("daily prices that differ from that day's stored records",
+              len(stale), not stale)
+
+        for day, stored, expected, source in stale[:5]:
+            print(f"           {day}: stored {stored:,.2f}, records give "
+                  f"{expected:,.2f} ({source})")
+
+        if stale:
+            print("           -> run: python data_job.py --rebuild-prices")
 
         orphan_prices = one(
             "SELECT COUNT(*) FROM prices WHERE price_date NOT IN "
@@ -1578,6 +2013,151 @@ def verify_database():
 
 
 # =========================================================
+# FRESHNESS CHECK: website vs auction records vs daily prices
+# =========================================================
+
+def freshness_report(check_website=True):
+    """Say whether the dashboard can show today's auction values.
+
+    Compares three things: the newest auction on the Spices Board page,
+    the newest stored auction record, and the newest stored daily price,
+    and lists the last 10 stored auction dates with their price status.
+    Read-only. Returns 0 when everything is in step, otherwise 1.
+    A website that cannot be checked counts as a problem, because the
+    comparison with the official source cannot be completed.
+    """
+
+    website_latest = None
+    website_error = None
+
+    if check_website:
+        try:
+            raw = extract_results_table(download_page(1))
+            website_latest = parse_dates(raw["dateofauction"]).max()
+            website_latest = (
+                website_latest.strftime("%Y-%m-%d")
+                if pd.notna(website_latest) else None
+            )
+        except Exception as error:
+            website_error = f"{type(error).__name__}: {error}"
+
+    if not DB_PATH.exists():
+        print(f"No database at {DB_PATH}.")
+        return 1
+
+    conn = sqlite3.connect(DB_PATH.as_uri() + "?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+
+    try:
+        records_latest = conn.execute(
+            "SELECT MAX(auction_date) FROM auction_records").fetchone()[0]
+        prices_latest = conn.execute(
+            "SELECT MAX(price_date) FROM prices").fetchone()[0]
+
+        dates = [
+            row[0] for row in conn.execute(
+                "SELECT DISTINCT auction_date FROM auction_records "
+                "ORDER BY auction_date DESC LIMIT 10"
+            )
+        ]
+
+        expected = calculate_daily_averages(
+            _records_from_db(conn, dates)
+        ).set_index("price_date")["price_per_kg"]
+
+        stored = {
+            row["price_date"]: (row["price_per_kg"], row["source"])
+            for row in conn.execute(
+                f"SELECT price_date, price_per_kg, source FROM prices "
+                f"WHERE price_date IN ({','.join('?' for _ in dates) or 'NULL'})",
+                dates,
+            )
+        }
+
+        counts = {
+            row[0]: row[1] for row in conn.execute(
+                "SELECT auction_date, COUNT(*) FROM auction_records "
+                "GROUP BY auction_date"
+            )
+        }
+
+        problems = []
+
+        print("\nFRESHNESS CHECK")
+        print("=" * 60)
+        print("Newest auction on the Spices Board page :",
+              website_latest or f"not checked ({website_error or 'offline'})")
+        print("Newest stored auction record            :", records_latest)
+        print("Newest stored daily price               :", prices_latest)
+
+        print("\n  date        sessions  stored price   records say   status")
+
+        for day in dates:
+
+            want = float(expected.get(day, float("nan")))
+            have = stored.get(day)
+
+            if have is None:
+                status = "MISSING DAILY PRICE"
+                problems.append(f"{day}: no daily price stored")
+                shown = "-"
+            elif abs(have[0] - want) > 0.01:
+                status = f"STALE ({have[1][:24]})"
+                problems.append(
+                    f"{day}: stored {have[0]:,.2f}, records give {want:,.2f}"
+                )
+                shown = f"{have[0]:,.2f}"
+            else:
+                status = "ok"
+                shown = f"{have[0]:,.2f}"
+
+            print(f"  {day}  {counts.get(day, 0):>8}  {shown:>12}  "
+                  f"{want:>12,.2f}   {status}")
+
+        print()
+
+        behind_website = bool(
+            website_latest and records_latest
+            and website_latest > records_latest
+        )
+
+        if behind_website:
+            problems.append(
+                f"database stops at {records_latest} but the website has "
+                f"{website_latest}"
+            )
+            print(f"CAUSE 1 - NOT UPDATED: the website has auctions up to "
+                  f"{website_latest}, your database stops at "
+                  f"{records_latest}.\n         Run: python run_collection.py "
+                  f"(and schedule it daily).")
+
+        if prices_latest != records_latest or any(
+            "daily price" in p or "stored" in p for p in problems
+        ):
+            print("CAUSE 2 - PRICES BEHIND RECORDS: auction records and daily "
+                  "prices disagree, so the date and the\n         price on a "
+                  "dashboard can come from different days.\n         Run: "
+                  "python data_job.py --rebuild-prices")
+
+        if website_error:
+            problems.append(
+                f"Official Spices Board website could not be checked: "
+                f"{website_error}"
+            )
+            print("ERROR: Official website verification failed.")
+            print(website_error)
+
+        if not problems:
+            print("In step: the newest auction on the website is stored and "
+                  "its daily price matches its records.")
+
+        return 1 if problems else 0
+
+    finally:
+        conn.close()
+
+
+# =========================================================
 # MAIN
 # =========================================================
 
@@ -1598,6 +2178,17 @@ def main(argv=None):
                         help="make a safety copy of the database")
     parser.add_argument("--pages", type=int, default=3,
                         help="website pages to read (10 rows each)")
+    parser.add_argument("--freshness", action="store_true",
+                        help="check website vs stored records vs daily "
+                             "prices (read-only)")
+    parser.add_argument("--offline", action="store_true",
+                        help="with --freshness: do not contact the website")
+    parser.add_argument("--rebuild-prices", action="store_true",
+                        help="recompute daily prices from the stored auction "
+                             "records (safety backup first)")
+    parser.add_argument("--days", type=int, default=None,
+                        help="with --rebuild-prices: only the most recent "
+                             "N days")
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -1612,6 +2203,32 @@ def main(argv=None):
 
         if args.verify:
             return verify_database()
+
+        if args.freshness:
+            return freshness_report(check_website=not args.offline)
+
+        if args.rebuild_prices:
+
+            saved = backup_database()
+
+            if saved:
+                print("Safety backup:", saved)
+
+            outcome = rebuild_daily_prices(days=args.days)
+
+            print(f"Checked {outcome['dates']} auction dates: "
+                  f"{outcome['added']} price(s) added, "
+                  f"{outcome['updated']} corrected, "
+                  f"{outcome['unchanged']} already correct.")
+
+            for day, before, after in outcome["changes"][:15]:
+                was = "none" if before is None else f"{before:,.2f}"
+                print(f"  {day}: {was} -> {after:,.2f}")
+
+            if len(outcome["changes"]) > 15:
+                print(f"  ... and {len(outcome['changes']) - 15} more")
+
+            return 0
 
         if args.backup:
             target = backup_database()

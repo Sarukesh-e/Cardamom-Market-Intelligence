@@ -397,7 +397,7 @@ def prepare_features(prices: pd.DataFrame) -> pd.DataFrame:
     df["Days_Between_Auctions"] = df["Date"].diff().dt.days
 
     df["Month"] = df["Date"].dt.month
-    df["Day_of_Week"] = df["Date"].dt.dayofweek
+    df["Day_of_Week"] = df["Date"].dt.day_of_week
     df["Quarter"] = df["Date"].dt.quarter
     df["Month_Sin"] = np.sin(2 * np.pi * df["Month"] / 12)
     df["Month_Cos"] = np.cos(2 * np.pi * df["Month"] / 12)

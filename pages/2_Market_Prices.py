@@ -41,6 +41,14 @@ _ICON_PATHS = {
 # HELPERS
 # --------------------------------------------------
 
+def stretch(func, *args, **kwargs):
+    """Fill the container width on both old and new Streamlit versions."""
+    try:
+        return func(*args, width="stretch", **kwargs)
+    except Exception:
+        return func(*args, use_container_width=True, **kwargs)
+
+
 def icon(name, size=22, color=EMERALD):
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" '
@@ -343,9 +351,9 @@ with chart_col:
             gridcolor="rgba(255,255,255,0.07)"
         )
 
-        st.plotly_chart(
+        stretch(
+            st.plotly_chart,
             fig,
-            use_container_width=True,
             config={"displayModeBar": False}
         )
         st.caption("All prices are recorded auction prices. Missing dates are not filled.")
@@ -583,9 +591,9 @@ with st.container(border=True):
             cmp_fig.update_yaxes(
                 tickformat=",", gridcolor="rgba(255,255,255,0.07)"
             )
-            st.plotly_chart(
+            stretch(
+                st.plotly_chart,
                 cmp_fig,
-                use_container_width=True,
                 config={"displayModeBar": False}
             )
 
@@ -625,9 +633,9 @@ with st.container(border=True):
     if table.empty:
         st.info("No records match your search.")
     else:
-        st.dataframe(
+        stretch(
+            st.dataframe,
             table,
-            use_container_width=True,
             hide_index=True,
             height=420,
             column_config={

@@ -1,5 +1,6 @@
 ﻿import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
 
 import data_job
@@ -72,7 +73,7 @@ def run_collection(max_pages=3):
         # Makes sure the log tables exist, even on a brand-new database.
         data_job.ensure_auction_table()
 
-        with sqlite3.connect(data_job.DB_PATH) as conn:
+        with closing(sqlite3.connect(data_job.DB_PATH)) as conn, conn:
 
             conn.execute("""
                 INSERT INTO collection_logs (

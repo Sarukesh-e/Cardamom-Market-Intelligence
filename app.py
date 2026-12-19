@@ -1,14 +1,19 @@
-
 import base64
+import logging
+import threading
+import time
 from pathlib import Path
 
 import streamlit as st
 
 from data_job import (
-    DB_PATH,
     DEFAULT_HISTORY_CSV,
-    import_historical_csv,
+    INIT_LOCK_WAIT_SECONDS,
+    database_status,
+    initialise_database,
 )
+
+log = logging.getLogger("cardamom.app")
 
 # set_page_config must be the first Streamlit command
 st.set_page_config(
@@ -25,25 +30,92 @@ ASSETS = Path(__file__).parent / "assets"
 # AUTOMATIC DATABASE INITIALIZATION
 # --------------------------------------------------
 
+@st.cache_resource
+def _initialisation_lock():
+    """One lock shared by every session in this server process.
+    (data_job.initialise_database adds a file lock for other processes.)"""
+    return threading.Lock()
+
+
+def _prepare_database():
+    """
+    Run the first-time load, one session at a time.
+
+    The wait for other sessions (thread lock) and for other processes
+    (file lock inside initialise_database) shares ONE deadline of
+    INIT_LOCK_WAIT_SECONDS, so a visitor never waits longer than that
+    in total. Raises TimeoutError when the wait runs out.
+    """
+
+    deadline = time.monotonic() + INIT_LOCK_WAIT_SECONDS
+
+    lock = _initialisation_lock()
+
+    if not lock.acquire(timeout=INIT_LOCK_WAIT_SECONDS):
+        raise TimeoutError("Database initialization lock timed out.")
+
+    try:
+        initialise_database(
+            lock_wait=max(0.0, deadline - time.monotonic())
+        )
+    finally:
+        lock.release()
+
+
 def initialize_public_database():
     """
-    Initialize the public database from historical CSV
-    only when the database does not already exist.
+    Make sure the public database is ready before any page loads.
+
+    "Ready" means the tables exist, auction records and daily prices are
+    stored, and the historical load left its completion record. A file
+    that merely exists is not enough: an empty or half-loaded database is
+    completed (nothing already stored is ever deleted), and a database
+    that is already complete is left alone.
+
+    Sessions that arrive during the first load wait for it instead of
+    starting a second one.
     """
 
-    if DB_PATH.exists():
+    state, _ = database_status()
+
+    if state == "ready":
         return
 
+    if state == "unreadable":
+        log.error("Public database file is unreadable.")
+        st.error(
+            "The market database could not be opened. "
+            "Please try again later."
+        )
+        st.stop()
+
     if not DEFAULT_HISTORY_CSV.exists():
-        st.error("Historical auction dataset is missing.")
+        log.error("Historical auction dataset is missing.")
+        st.error(
+            "The historical auction dataset is missing, so the market "
+            "data cannot be prepared."
+        )
         st.stop()
 
     try:
         with st.spinner("Preparing historical cardamom market data..."):
-            import_historical_csv(DEFAULT_HISTORY_CSV)
+            _prepare_database()
+
+    except TimeoutError:
+        log.error("Timed out waiting for another session to prepare data.")
+        st.warning(
+            "The market data is still being prepared. "
+            "Please refresh this page in a minute."
+        )
+        st.stop()
 
     except Exception as error:
-        st.error(f"Database initialization failed: {error}")
+        # Full details go to the server log, not to the public page.
+        log.exception("Database initialization failed")
+        st.error(
+            "The market data could not be prepared "
+            f"({type(error).__name__}). Please try again later."
+        )
         st.stop()
 
 

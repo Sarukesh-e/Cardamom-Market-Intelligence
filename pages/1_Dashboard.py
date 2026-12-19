@@ -23,6 +23,14 @@ ASSETS = Path(__file__).resolve().parent.parent / "assets"
 # HELPERS
 # --------------------------------------------------
 
+def stretch(func, *args, **kwargs):
+    """Fill the container width on both old and new Streamlit versions."""
+    try:
+        return func(*args, width="stretch", **kwargs)
+    except TypeError:
+        return func(*args, use_container_width=True, **kwargs)
+
+
 @st.cache_data(show_spinner=False)
 def data_uri(filename):
     path = ASSETS / filename
@@ -308,9 +316,9 @@ with left:
                 gridcolor="rgba(255,255,255,0.07)"
             )
 
-            st.plotly_chart(
+            stretch(
+                st.plotly_chart,
                 fig,
-                use_container_width=True,
                 config={"displayModeBar": False}
             )
 
@@ -358,10 +366,14 @@ with right:
             st.markdown(auction_table(auction_df), unsafe_allow_html=True)
             # Opens the full auction history page (sorting, filtering,
             # pagination and download belong on that page).
-            st.page_link(
-                "pages/4_Auctioneers.py",
-                label="View all auctions →"
-            )
+            try:
+                st.page_link(
+                    "pages/4_Auctioneers.py",
+                    label="View all auctions →"
+                )
+            except Exception:
+                # page_link only works when the page is registered in app.py
+                st.caption("Open the Auctioneers page for the full auction list.")
         else:
             st.info("No recent auction records are available.")
 
