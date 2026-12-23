@@ -1,6 +1,7 @@
 import base64
 import html
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -149,6 +150,54 @@ def auction_table(df):
 
 
 # --------------------------------------------------
+# DATE CLARITY: INDIA TIME AND LATEST AUCTION AGE
+# --------------------------------------------------
+
+INDIA_TIME = timezone(timedelta(hours=5, minutes=30))
+
+
+def today_in_india():
+    return datetime.now(INDIA_TIME).date()
+
+
+def format_long_date(value):
+    return f"{value:%A}, {value.day} {value:%B %Y}"
+
+
+def get_auction_age(auction_day, today):
+    """Return (label, colour, explanation) from calendar days only.
+
+    No weekday or holiday schedule is assumed:
+      today          green
+      yesterday      gold
+      2-7 days ago   amber
+      over 7 days    red
+    """
+
+    days = (today - auction_day).days
+
+    if days == 0:
+        return ("Today's auction", "#3FB950",
+            "This is today's recorded auction.")
+
+    if days < 0:
+        return ("Future auction date", "#F85149",
+            "The recorded auction date is ahead of today's date. Check the data.")
+
+    if days == 1:
+        return ("Yesterday's auction", "#D4AF37",
+                "This is the latest recorded auction. Today's auction "
+                "result may be published later.")
+
+    return (
+        f"{days} days ago",
+        "#E3A008" if days <= 7 else "#F85149",
+        f"The latest recorded auction was {days} days ago. Check the "
+        "latest data collection before relying on this price.",
+    )
+
+
+# --------------------------------------------------
 # LOAD MARKET DATA
 # --------------------------------------------------
 
@@ -166,6 +215,13 @@ try:
 
     price = float(latest_price["price_per_kg"])
     price_date = latest_price["price_date"]
+
+    # Convert the stored auction date safely to a Python date.
+    auction_day = pd.to_datetime(price_date).date()
+    today = today_in_india()
+    today_label = format_long_date(today)
+    auction_label = format_long_date(auction_day)
+    age_label, age_colour, age_note = get_auction_age(auction_day, today)
 
 except Exception as error:
     st.error("Unable to load dashboard data.")
@@ -215,8 +271,19 @@ LATEST RECORDED AUCTION PRICE
 ₹{price:,.2f}
 <span style="font-size:16px;color:#A5B8B5;font-weight:400;">&nbsp;/ kg</span>
 </div>
-<p style="color:#A5B8B5;font-size:13px;margin:10px 0 0;display:flex;align-items:center;gap:8px;">
-{icon("calendar", 16)} Auction date: {price_date}
+<div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:16px;">
+    <div style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;padding:10px 14px;min-width:220px;">
+        <p style="color:#A5B8B5;font-size:11px;letter-spacing:1px;margin:0 0 4px;">TODAY (INDIA)</p>
+        <p style="color:#FFFFFF;font-size:15px;font-weight:600;margin:0;">{today_label}</p>
+    </div>
+    <div style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;padding:10px 14px;min-width:220px;">
+        <p style="color:#A5B8B5;font-size:11px;letter-spacing:1px;margin:0 0 4px;">PRICE FROM AUCTION ON</p>
+        <p style="color:#FFFFFF;font-size:15px;font-weight:600;margin:0;">{auction_label}</p>
+        <p style="color:{age_colour};font-size:12px;font-weight:700;margin:4px 0 0;">{age_label}</p>
+    </div>
+</div>
+<p style="color:#A5B8B5;font-size:12px;margin:12px 0 0;">
+    This price belongs to the auction held on {auction_label}; it is not automatically today's price. {age_note}
 </p>
 </div>
 """,
@@ -346,7 +413,7 @@ with left:
             '<div class="ci-row">'
             + info_item("calendar", "First Auction",
                         date_range.get("first_date") or "Unavailable")
-            + info_item("calendar", "Latest Auction",
+            + info_item("calendar", "Most Recent Auction",
                         date_range.get("latest_date") or "Unavailable")
             + info_item("calendar", "Total Price Days",
                         f"{date_range.get('total_price_days', 0):,}")
@@ -383,10 +450,9 @@ with right:
         st.markdown("##### Data Information")
         st.markdown(
             '<div class="ci-row">'
-            + info_item("calendar", "Latest Price Date",
-                        freshness.get("latest_price_date") or "Unavailable")
-            + info_item("calendar", "Latest Auction Date",
-                        freshness.get("latest_auction_date") or "Unavailable")
+            + info_item("calendar", "Price Shown Is For Auction On",
+                        auction_label)
+            + info_item("calendar", "Today (India)", today_label)
             + info_item("clock", "Last Successful Collection",
                         freshness.get("last_successful_collection") or "Unavailable")
             + "</div>",

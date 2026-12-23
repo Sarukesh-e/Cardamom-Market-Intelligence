@@ -2082,6 +2082,7 @@ def freshness_report(check_website=True):
         }
 
         problems = []
+        price_problems = []
 
         print("\nFRESHNESS CHECK")
         print("=" * 60)
@@ -2099,11 +2100,11 @@ def freshness_report(check_website=True):
 
             if have is None:
                 status = "MISSING DAILY PRICE"
-                problems.append(f"{day}: no daily price stored")
+                price_problems.append(f"{day}: no daily price stored")
                 shown = "-"
             elif abs(have[0] - want) > 0.01:
                 status = f"STALE ({have[1][:24]})"
-                problems.append(
+                price_problems.append(
                     f"{day}: stored {have[0]:,.2f}, records give {want:,.2f}"
                 )
                 shown = f"{have[0]:,.2f}"
@@ -2121,6 +2122,8 @@ def freshness_report(check_website=True):
             and website_latest > records_latest
         )
 
+        problems += price_problems
+
         if behind_website:
             problems.append(
                 f"database stops at {records_latest} but the website has "
@@ -2131,9 +2134,7 @@ def freshness_report(check_website=True):
                   f"{records_latest}.\n         Run: python run_collection.py "
                   f"(and schedule it daily).")
 
-        if prices_latest != records_latest or any(
-            "daily price" in p or "stored" in p for p in problems
-        ):
+        if prices_latest != records_latest or price_problems:
             print("CAUSE 2 - PRICES BEHIND RECORDS: auction records and daily "
                   "prices disagree, so the date and the\n         price on a "
                   "dashboard can come from different days.\n         Run: "
