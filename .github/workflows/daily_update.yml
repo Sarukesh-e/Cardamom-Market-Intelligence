@@ -2,8 +2,8 @@ name: Daily cardamom update
 
 on:
   schedule:
-    - cron: "30 4 * * *"
-    - cron: "30 12 * * *"
+    - cron: "15 8 * * *"
+    - cron: "0 13 * * *"
   workflow_dispatch:
 
 permissions:
