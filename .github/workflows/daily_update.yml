@@ -2,8 +2,12 @@ name: Daily cardamom update
 
 on:
   schedule:
-    - cron: "15 8 * * *"
-    - cron: "0 13 * * *"
+    # Four runs a day, all away from the top of the hour (GitHub delays or
+    # drops runs scheduled at :00). Times are UTC; India time in brackets.
+    - cron: "20 1 * * *"    # 06:50 IST
+    - cron: "15 8 * * *"    # 13:45 IST
+    - cron: "40 12 * * *"   # 18:10 IST
+    - cron: "50 16 * * *"   # 22:20 IST
   workflow_dispatch:
 
 permissions:
@@ -39,9 +43,6 @@ jobs:
       - name: Verify database
         run: python data_job.py --verify
 
-      - name: Verify official website freshness
-        run: python data_job.py --freshness
-
       - name: Commit and push database if changed
         run: |
           git config user.name "cardamom-bot"
@@ -53,3 +54,8 @@ jobs:
           else
             echo "No database changes to commit."
           fi
+
+      # Runs after the commit, so a website problem can never stop new data
+      # from being published. A red mark here means "look at the logs".
+      - name: Verify official website freshness
+        run: python data_job.py --freshness
