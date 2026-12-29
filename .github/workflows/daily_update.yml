@@ -2,12 +2,11 @@ name: Daily cardamom update
 
 on:
   schedule:
-    # Four runs a day, all away from the top of the hour (GitHub delays or
-    # drops runs scheduled at :00). Times are UTC; India time in brackets.
-    - cron: "20 1 * * *"    # 06:50 IST
-    - cron: "15 8 * * *"    # 13:45 IST
-    - cron: "40 12 * * *"   # 18:10 IST
-    - cron: "50 16 * * *"   # 22:20 IST
+    # Every hour from 09:17 to 23:17 India time (03:47 to 17:47 UTC).
+    # Not at :00, because GitHub delays or drops runs at the top of the hour.
+    # The Spices Board publishes results at no fixed time, so frequent
+    # checks catch each result soon after it appears.
+    - cron: "47 3-17 * * *"
   workflow_dispatch:
 
 permissions:
@@ -37,25 +36,40 @@ jobs:
       - name: Create database if missing
         run: test -f database/cardamom_public.db || python data_job.py --history
 
+      - name: Remember the auction data before collecting
+        id: before
+        run: echo "fingerprint=$(python data_job.py --fingerprint)" >> "$GITHUB_OUTPUT"
+
       - name: Fetch latest auctions
-        run: python run_collection.py
+        run: |
+          date -u '+Run started %Y-%m-%d %H:%M UTC'
+          python run_collection.py
 
       - name: Verify database
         run: python data_job.py --verify
 
-      - name: Commit and push database if changed
+      # Every run adds a log row, so the database FILE changes on every run.
+      # Commit only when the auction data itself changed, otherwise the
+      # repository would grow by one database copy per run.
+      - name: Commit and push database if the auction data changed
+        env:
+          BEFORE: ${{ steps.before.outputs.fingerprint }}
         run: |
+          AFTER=$(python data_job.py --fingerprint)
+          echo "Auction data before: $BEFORE"
+          echo "Auction data after:  $AFTER"
           git config user.name "cardamom-bot"
           git config user.email "cardamom-bot@users.noreply.github.com"
-          git add -f database/cardamom_public.db
-          if ! git diff --cached --quiet; then
+          if [ "$BEFORE" != "$AFTER" ] || ! git ls-files --error-unmatch database/cardamom_public.db > /dev/null 2>&1; then
+            git add -f database/cardamom_public.db
             git commit -m "Daily auction update $(date -u +%F)"
             git push
           else
-            echo "No database changes to commit."
+            echo "No new auction data. Nothing to commit."
           fi
 
       # Runs after the commit, so a website problem can never stop new data
-      # from being published. A red mark here means "look at the logs".
+      # from being published. The result is also shown on the run summary page.
       - name: Verify official website freshness
-        run: python data_job.py --freshness
+        shell: bash
+        run: python data_job.py --freshness | tee -a "$GITHUB_STEP_SUMMARY"

@@ -13,6 +13,7 @@ Usage (run from the Public_Cardamom_App folder):
     python data_job.py --update --pages 5  # read more pages (10 rows per page)
     python data_job.py --freshness         # website vs records vs daily prices
     python data_job.py --rebuild-prices    # make daily prices match the records
+    python data_job.py --fingerprint       # hash of the auction data (ignores logs)
 """
 
 import argparse
@@ -185,7 +186,13 @@ def download_page(page=1, retries=MAX_RETRIES):
 
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html"},
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "text/html",
+            # Ask for the live page, not a copy kept by a cache in between.
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
     )
 
     last_error = None
@@ -2013,6 +2020,45 @@ def verify_database():
 
 
 # =========================================================
+# DATA FINGERPRINT (did the auction data really change?)
+# =========================================================
+
+def data_fingerprint():
+    """Short hash of the auction records and daily prices only.
+
+    Every collection run writes a log row, so the database FILE changes on
+    every run even when no new auction was published. This hash ignores the
+    log tables, so a scheduled job can commit only when the data changed.
+    Read-only. Returns "empty" when there is no database.
+    """
+
+    if not DB_PATH.exists():
+        return "empty"
+
+    conn = sqlite3.connect(DB_PATH.as_uri() + "?mode=ro", uri=True)
+
+    digest = hashlib.sha256()
+
+    try:
+        for sql in (
+            "SELECT auction_date, lower(trim(auctioneer)), no_of_lots, "
+            "qty_arrived_kg, qty_sold_kg, max_price, min_price, avg_price "
+            "FROM auction_records ORDER BY auction_date, "
+            "lower(trim(auctioneer))",
+            "SELECT price_date, price_per_kg FROM prices ORDER BY price_date",
+        ):
+            for row in conn.execute(sql):
+                digest.update(repr(row).encode("utf-8"))
+
+            digest.update(b"|")
+
+    finally:
+        conn.close()
+
+    return digest.hexdigest()[:16]
+
+
+# =========================================================
 # FRESHNESS CHECK: website vs auction records vs daily prices
 # =========================================================
 
@@ -2182,6 +2228,9 @@ def main(argv=None):
     parser.add_argument("--freshness", action="store_true",
                         help="check website vs stored records vs daily "
                              "prices (read-only)")
+    parser.add_argument("--fingerprint", action="store_true",
+                        help="print a short hash of the auction data "
+                             "(ignores log rows)")
     parser.add_argument("--offline", action="store_true",
                         help="with --freshness: do not contact the website")
     parser.add_argument("--rebuild-prices", action="store_true",
@@ -2204,6 +2253,10 @@ def main(argv=None):
 
         if args.verify:
             return verify_database()
+
+        if args.fingerprint:
+            print(data_fingerprint())
+            return 0
 
         if args.freshness:
             return freshness_report(check_website=not args.offline)
