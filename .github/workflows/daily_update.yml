@@ -4,10 +4,12 @@ on:
   schedule:
     # Every hour from 09:17 to 23:17 India time (03:47 to 17:47 UTC).
     # Not at :00, because GitHub delays or drops runs at the top of the hour.
-    # The Spices Board publishes results at no fixed time, so frequent
-    # checks catch each result soon after it appears.
     - cron: "47 3-17 * * *"
   workflow_dispatch:
+  # Starts a run whenever this file itself is committed.
+  push:
+    paths:
+      - ".github/workflows/daily_update.yml"
 
 permissions:
   contents: write
